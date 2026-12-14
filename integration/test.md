@@ -143,6 +143,8 @@ integration/.logs/verify-summary-<时间>-<编号>/summary.json
 默认清理 `integration/.runtime/` 中记录的进程，以及 `integration/.logs/` 和
 `integration/.runtime/` 下的对应场景产物。不会读取或删除
 `examples/**/.logs/`、`examples/**/.runtime/` 中的手动运行产物，也不会删除示例源码或 YAML。
+除记录进程外，还会停止所选场景下没有进程记录的 demo 进程，即运行所选示例目录或对应
+fixture 脚本的 Python 进程。无法校验的进程记录只列出原因，不会被发信号。
 
 ## 远端验证
 
@@ -247,7 +249,12 @@ JSON，`result.json` 的 `exit_code` 为 0 才通过，`verification.log` 保存
 最多 20 秒。服务对象留在 Polaris 上。`./integration/cleanup.sh --force` 停止仍在运行的
 demo 进程；`--delete-services` 只删除当前命名空间里符合
 `<场景>-<provider|caller|callee>-<17位时间戳>` 的服务，并兼容识别迁移前的
-`polaris-python-e2e-<场景>-<17位时间戳>` 服务。各场景的逐步说明在
+`polaris-python-e2e-<场景>-<17位时间戳>` 服务。进程被终止后，Polaris 不会删除心跳超时的
+实例，只把它标记为不健康，服务因此一直删不掉；`--delete-services` 会先删除这些残留实例
+再删服务，60 秒内重试。被拒绝的服务下若还有健康实例（有进程在心跳），会先停止本机仍连接
+注册中心的 polaris Python 进程（含其他部署包目录残留的进程）再删；找不到本机属主时，
+删完实例后会在更长窗口（最多 60 秒）内轮询服务是否被重建，被重建则再停进程并重删，仍被
+重建则报错并列出实例。各场景的逐步说明在
 `integration/scenarios/<scenario>/test.md`。
 
 真实实例的注册 IP 统一通过 `get_local_host(POLARIS_SERVER_ADDRESS)` 获取，即本机

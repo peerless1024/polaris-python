@@ -143,6 +143,10 @@ cloud-runs/<run-id>/
 ./integration/cleanup.sh --force --delete-services
 ```
 
+部署包内的 `integration/cleanup.sh`、`logs.sh`、`verify*.sh` 会自动使用包内
+`runtime/` 的依赖；若云主机默认 `python3` 不是 3.12，用
+`POLARIS_PYTHON=/path/to/python3.12` 指定解释器。
+
 ## 云端打包日志
 
 `run-e2e.sh` 结束时会自动生成：

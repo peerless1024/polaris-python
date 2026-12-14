@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -177,3 +178,111 @@ def test_cloud_log_pack_and_local_import(tmp_path):
     text = analysis.read_text(encoding="utf-8")
     assert "1 passed, 0 failed" in text
     assert "quickstart" in text
+
+
+def write_staged_package(tmp_path, runtime=True):
+    """Stage the integration entry points the way build-package.sh does."""
+    root = tmp_path / "polaris-python-cloud-test"
+    integration = root / "integration"
+    integration.mkdir(parents=True)
+    for name in ("_scripts.sh", "cleanup.sh"):
+        shutil.copy2(REPO / "integration" / name, integration / name)
+    (integration / "_manage.py").write_text(
+        "import json, os, sys\n"
+        "import bundled_dep\n"
+        "print(json.dumps({\n"
+        "    'value': bundled_dep.VALUE,\n"
+        "    'executable': sys.executable,\n"
+        "    'pythonpath': os.environ.get('PYTHONPATH', ''),\n"
+        "    'args': sys.argv[1:],\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    if runtime:
+        (root / "runtime").mkdir()
+        (root / "runtime/bundled_dep.py").write_text("VALUE = 42\n", encoding="utf-8")
+    return root
+
+
+def staged_bin_dir(tmp_path, interpreters):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, real in interpreters.items():
+        path = bin_dir / name
+        if real:
+            path.symlink_to(sys.executable)
+        else:
+            path.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            path.chmod(0o755)
+    return bin_dir
+
+
+def staged_env(bin_dir):
+    env = os.environ.copy()
+    env.pop("POLARIS_PYTHON", None)
+    env.pop("PYTHONPATH", None)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+def test_cleanup_uses_bundled_runtime_without_run_e2e(tmp_path):
+    root = write_staged_package(tmp_path)
+    bin_dir = staged_bin_dir(tmp_path, {"python3.12": True})
+
+    result = subprocess.run(
+        ["bash", root / "integration/cleanup.sh", "--force"],
+        cwd=root,
+        env=staged_env(bin_dir),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["value"] == 42
+    assert payload["args"] == [
+        "--directory",
+        str(root / "integration"),
+        "cleanup",
+        "--force",
+    ]
+    assert Path(payload["executable"]).resolve() == Path(sys.executable).resolve()
+    assert str(root / "runtime") in payload["pythonpath"].split(os.pathsep)
+
+
+def test_cleanup_skips_unusable_python3_12_for_bundled_runtime(tmp_path):
+    root = write_staged_package(tmp_path)
+    bin_dir = staged_bin_dir(tmp_path, {"python3.12": False, "python3": True})
+
+    result = subprocess.run(
+        ["bash", root / "integration/cleanup.sh", "--force"],
+        cwd=root,
+        env=staged_env(bin_dir),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["value"] == 42
+    assert Path(payload["executable"]).resolve() == Path(sys.executable).resolve()
+
+
+def test_cleanup_requires_python3_12_for_bundled_runtime(tmp_path):
+    root = write_staged_package(tmp_path)
+    bin_dir = staged_bin_dir(tmp_path, {"python3.12": False, "python3": False})
+
+    result = subprocess.run(
+        ["bash", root / "integration/cleanup.sh", "--force"],
+        cwd=root,
+        env=staged_env(bin_dir),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+    assert result.returncode != 0
+    assert "Python 3.12 for the bundled runtime" in result.stderr
+    assert "POLARIS_PYTHON" in result.stderr

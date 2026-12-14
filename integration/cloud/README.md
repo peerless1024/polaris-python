@@ -37,5 +37,9 @@ is a separate explicit action:
 ./integration/cleanup.sh --force --delete-services
 ```
 
+The package's `integration/cleanup.sh`, `logs.sh`, and `verify*.sh` load
+dependencies from the bundled `runtime/` automatically; if the default
+`python3` is not 3.12, point `POLARIS_PYTHON` at a Python 3.12 interpreter.
+
 See [README-zh.md](README-zh.md) for the complete workflow, options, package
 manifest, import checks, and troubleshooting order.

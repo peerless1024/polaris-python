@@ -16,6 +16,7 @@
 """Verify working-directory independence, retained logs and cleanup ownership."""
 
 import asyncio
+import io
 import json
 import os
 import re
@@ -23,6 +24,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import urllib.error
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -1356,6 +1358,108 @@ def example_tree(monkeypatch, tmp_path):
     return root
 
 
+class ConsoleResponse:
+    """Minimal stand-in for the response returned by urllib.request.urlopen."""
+
+    status = 200
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def read(self):
+        return self.payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+
+def script_console(monkeypatch, routes):
+    """Answer console requests from scripted replies and return the requests.
+
+    Routes are keyed by ``(method, url without query)`` and hold ``(status,
+    body[, headers])`` replies. A route consumes its replies in order and keeps
+    answering with the last one.
+    """
+    requests = []
+
+    def fake_urlopen(request, timeout=None):
+        requests.append(request)
+        replies = routes[(request.get_method(), request.full_url.split("?", 1)[0])]
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        payload = json.dumps(reply[1]).encode("utf-8")
+        if reply[0] >= 400:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                reply[0],
+                "Error",
+                reply[2] if len(reply) > 2 else {},
+                io.BytesIO(payload),
+            )
+        return ConsoleResponse(payload)
+
+    monkeypatch.setattr(manager.urllib.request, "urlopen", fake_urlopen)
+    return requests
+
+
+def script_registry_client(monkeypatch, pids=(4242,)):
+    """Pretend polaris Python processes are connected to the registry.
+
+    Each lookup returns the next PID from ``pids`` and nothing afterwards.
+    """
+    class FakeProcess:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def cmdline(self):
+            return [
+                "python3.12",
+                "/root/polaris-python-cloud-0.0.1/examples/a2a/main.py",
+            ]
+
+    stopped = []
+    remaining = list(pids)
+
+    def fake_stop(processes):
+        stopped.extend(processes)
+        return []
+
+    monkeypatch.setattr(manager, "is_local_address", lambda host: True)
+    monkeypatch.setattr(
+        manager,
+        "registry_client_processes",
+        lambda: [FakeProcess(remaining.pop(0))] if remaining else [],
+    )
+    monkeypatch.setattr(manager, "stop_processes", fake_stop)
+    return stopped
+
+
+def ticking_clock(monkeypatch, step=5.0):
+    """Make the cleanup's monotonic clock advance on every reading."""
+    readings = [0.0]
+
+    def monotonic():
+        value = readings[0]
+        readings[0] += step
+        return value
+
+    monkeypatch.setattr(manager.time, "monotonic", monotonic)
+
+
+def fake_clock(monkeypatch):
+    """Drive the cleanup clock: sleeping advances the monotonic time."""
+    now = [0.0]
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(manager.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(manager.time, "sleep", sleep)
+    return now
+
+
 def test_cleanup_preview_and_removal_are_scoped_to_selected_demo(example_tree, capsys):
     selected = example_tree / "sdkconfig/code"
     other = example_tree / "sdkconfig/file"
@@ -1455,51 +1559,34 @@ def test_cleanup_keep_logs_stops_processes_but_preserves_logs(example_tree):
 
 
 def test_cleanup_delete_services_targets_only_e2e_services(monkeypatch):
-    calls = []
-
-    class Response:
-        def __init__(self, body):
-            self.body = body
-
-        def read(self):
-            return json.dumps(self.body).encode("utf-8")
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc_value, traceback):
-            return False
-
-    def fake_urlopen(request, timeout=None):
-        calls.append(request)
-        if len(calls) == 1:
-            body = {
-                "code": 200000,
-                "services": [
-                    {
-                        "namespace": "polaris-python-integration",
-                        "name": "quickstart-provider-20261112152634723",
-                    },
-                    {
-                        "namespace": "polaris-python-integration",
-                        "name": "polaris-python-e2e-quickstart-20261112152634723",
-                    },
-                    {
-                        "namespace": "polaris-python-integration",
-                        "name": "mcp-provider-20261112152634724",
-                    },
-                    {
-                        "namespace": "polaris-python-integration",
-                        "name": "business-service",
-                    },
-                    {"namespace": "other", "name": "polaris-python-e2e-not-selected"},
-                ],
-            }
-        else:
-            body = {"code": 200000, "responses": [{"code": 200000}]}
-        return Response(body)
-
-    monkeypatch.setattr(manager.urllib.request, "urlopen", fake_urlopen)
+    console = "http://1.2.3.4:8090"
+    calls = script_console(monkeypatch, {
+        ("GET", f"{console}/naming/v1/services"): [(200, {
+            "code": 200000,
+            "services": [
+                {
+                    "namespace": "polaris-python-integration",
+                    "name": "quickstart-provider-20261112152634723",
+                },
+                {
+                    "namespace": "polaris-python-integration",
+                    "name": "polaris-python-e2e-quickstart-20261112152634723",
+                },
+                {
+                    "namespace": "polaris-python-integration",
+                    "name": "mcp-provider-20261112152634724",
+                },
+                {
+                    "namespace": "polaris-python-integration",
+                    "name": "business-service",
+                },
+                {"namespace": "other", "name": "polaris-python-e2e-not-selected"},
+            ],
+        })],
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+    })
     monkeypatch.setenv("POLARIS_SERVER_ADDRESS", "1.2.3.4:8091")
     monkeypatch.setenv("POLARIS_SERVICE_TOKEN", "service-token")
     address, namespace, names = manager.test_services()
@@ -1521,6 +1608,522 @@ def test_cleanup_delete_services_targets_only_e2e_services(monkeypatch):
     assert json.loads(calls[1].data) == [
         {"namespace": namespace, "name": name} for name in names
     ]
+
+
+def test_delete_test_services_deletes_leftover_instances_before_retrying(monkeypatch):
+    console = "http://127.0.0.1:8090"
+    name = "quickstart-provider-20261112152634723"
+    instance = {
+        "id": "instance-1",
+        "namespace": "ns",
+        "service": name,
+        "host": "10.0.0.7",
+        "port": 1,
+        "health_check": {"heartbeat": {"ttl": 5}},
+    }
+    calls = script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            (400, {
+                "code": 400204,
+                "responses": [
+                    {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+                ],
+            }, {"X-Polaris-Code": "400204"}),
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": [instance]}),
+        ],
+        ("POST", f"{console}/naming/v1/instances/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/services"): [
+            (200, {"code": 200000, "services": []}),
+        ],
+    })
+    clock = fake_clock(monkeypatch)
+
+    assert manager.delete_test_services(console, "ns", [name]) == [name]
+    assert [request.full_url for request in calls] == [
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/instances?namespace=ns&service={name}",
+        f"{console}/naming/v1/instances/delete",
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/services?namespace=ns",
+        f"{console}/naming/v1/services?namespace=ns",
+        f"{console}/naming/v1/services?namespace=ns",
+        f"{console}/naming/v1/services?namespace=ns",
+    ]
+    assert json.loads(calls[2].data) == [
+        {"id": "instance-1", "namespace": "ns", "service": name},
+    ]
+    assert clock[0] == (
+        manager.SERVICE_DELETE_RETRY_INTERVAL + manager.settle_seconds([instance])
+    )
+
+
+def test_settle_seconds_cover_two_failed_heartbeats():
+    assert manager.settle_seconds([{"health_check": {"heartbeat": {"ttl": 3}}}]) == 11
+    assert manager.settle_seconds([{}]) == 2 * manager.DEFAULT_INSTANCE_TTL + 5
+    assert manager.settle_seconds(
+        [{"health_check": {"heartbeat": {"ttl": 60}}}]
+    ) == manager.SERVICE_DELETE_SETTLE_MAX
+
+
+def test_registry_client_processes_match_only_the_registry_address(monkeypatch):
+    monkeypatch.setenv("POLARIS_SERVER_ADDRESS", "127.0.0.1:8091")
+
+    class Connection:
+        def __init__(self, pid, ip, port):
+            self.pid = pid
+            self.raddr = SimpleNamespace(ip=ip, port=port)
+
+    connections = [
+        Connection(os.getpid(), "127.0.0.1", 8091),
+        Connection(os.getpid(), "127.0.0.1", 8090),
+        Connection(None, "127.0.0.1", 8091),
+        Connection(os.getpid(), "10.0.0.1", 8091),
+    ]
+    monkeypatch.setattr(psutil, "net_connections", lambda kind=None: connections)
+
+    assert [process.pid for process in manager.registry_client_processes()] == [
+        os.getpid()
+    ]
+
+
+def test_delete_test_services_stops_the_process_that_recreates_a_service(
+    monkeypatch, capsys,
+):
+    console = "http://127.0.0.1:8090"
+    name = "a2a-provider-20261116180942110"
+    instance = {
+        "id": "instance-1",
+        "namespace": "ns",
+        "service": name,
+        "host": "127.0.0.1",
+        "port": 1,
+        "health_check": {"heartbeat": {"ttl": 5}},
+    }
+    refused = (400, {
+        "code": 400204,
+        "responses": [
+            {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+        ],
+    })
+    deleted = (200, {"code": 200000, "responses": [{"code": 200000}]})
+    calls = script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            refused,
+            deleted,
+            deleted,
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": [instance]}),
+        ],
+        ("POST", f"{console}/naming/v1/instances/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/services"): [
+            (200, {"code": 200000, "services": [{"namespace": "ns", "name": name}]}),
+            (200, {"code": 200000, "services": []}),
+        ],
+    })
+
+    fake_clock(monkeypatch)
+    stopped = script_registry_client(monkeypatch)
+
+    assert manager.delete_test_services(console, "ns", [name]) == [name]
+    assert [process.pid for process, _ in stopped] == [4242]
+    assert [request.full_url for request in calls] == [
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/instances?namespace=ns&service={name}",
+        f"{console}/naming/v1/instances/delete",
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/services?namespace=ns",
+        f"{console}/naming/v1/instances?namespace=ns&service={name}",
+        f"{console}/naming/v1/services/delete",
+    ]
+    assert "Stopping process holding registered instances: 4242" in (
+        capsys.readouterr().out
+    )
+
+
+def test_delete_test_services_stops_the_live_owner_of_a_healthy_instance(
+    monkeypatch, capsys,
+):
+    console = "http://127.0.0.1:8090"
+    name = "a2a-provider-20261116180942110"
+    instance = {
+        "id": "instance-1",
+        "namespace": "ns",
+        "service": name,
+        "host": "127.0.0.1",
+        "port": 1,
+        "healthy": True,
+        "enableHealthCheck": True,
+        "healthCheck": {"type": "HEARTBEAT", "heartbeat": {"ttl": 5}},
+    }
+    calls = script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            (400, {
+                "code": 400204,
+                "responses": [
+                    {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+                ],
+            }),
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": [instance]}),
+        ],
+        ("POST", f"{console}/naming/v1/instances/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/services"): [
+            (200, {"code": 200000, "services": []}),
+        ],
+    })
+    clock = fake_clock(monkeypatch)
+    stopped = script_registry_client(monkeypatch)
+
+    assert manager.delete_test_services(console, "ns", [name]) == [name]
+    assert [process.pid for process, _ in stopped] == [4242]
+    assert [request.full_url for request in calls[:4]] == [
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/instances?namespace=ns&service={name}",
+        f"{console}/naming/v1/instances/delete",
+        f"{console}/naming/v1/services/delete",
+    ]
+    assert all(
+        request.full_url == f"{console}/naming/v1/services?namespace=ns"
+        for request in calls[4:]
+    )
+    assert clock[0] == (
+        manager.SERVICE_DELETE_RETRY_INTERVAL + manager.settle_seconds([instance])
+    )
+    assert "Stopping process holding registered instances: 4242" in (
+        capsys.readouterr().out
+    )
+
+
+def test_wait_for_recreated_polls_the_whole_window(monkeypatch):
+    console = "http://127.0.0.1:8090"
+    name = "a2a-provider-20261116180942110"
+    calls = script_console(monkeypatch, {
+        ("GET", f"{console}/naming/v1/services"): [
+            (200, {"code": 200000, "services": []}),
+            (200, {"code": 200000, "services": []}),
+            (200, {"code": 200000, "services": []}),
+            (200, {"code": 200000, "services": []}),
+            (200, {"code": 200000, "services": []}),
+            (200, {"code": 200000, "services": []}),
+            (200, {
+                "code": 200000,
+                "services": [{"namespace": "ns", "name": name}],
+            }),
+        ],
+    })
+    clock = fake_clock(monkeypatch)
+
+    assert manager.wait_for_recreated(console, "ns", [name], 60) == [name]
+    assert len(calls) == 7
+    assert clock[0] == 30.0
+
+
+def test_instance_ttl_and_heartbeat_detection_read_console_fields():
+    instance = {
+        "healthy": True,
+        "enableHealthCheck": True,
+        "healthCheck": {"type": "HEARTBEAT", "heartbeat": {"ttl": 3}},
+    }
+    assert manager.instance_ttl(instance) == 3
+    assert manager.is_heartbeating_instance(instance)
+    assert not manager.is_heartbeating_instance({**instance, "healthy": False})
+    assert not manager.is_heartbeating_instance(
+        {**instance, "enableHealthCheck": False}
+    )
+    assert not manager.is_heartbeating_instance({"healthy": True})
+    assert manager.settle_seconds([instance]) == 11
+
+
+def test_delete_test_services_reports_a_service_that_keeps_coming_back(monkeypatch):
+    console = "http://127.0.0.1:8090"
+    name = "a2a-provider-20261116180942110"
+    instance = {
+        "id": "instance-1",
+        "namespace": "ns",
+        "service": name,
+        "host": "127.0.0.1",
+        "port": 1,
+        "health_check": {"heartbeat": {"ttl": 5}},
+    }
+    refused = (400, {
+        "code": 400204,
+        "responses": [
+            {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+        ],
+    })
+    deleted = (200, {"code": 200000, "responses": [{"code": 200000}]})
+    script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            refused,
+            deleted,
+            refused,
+            deleted,
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": [instance]}),
+        ],
+        ("POST", f"{console}/naming/v1/instances/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/services"): [
+            (200, {"code": 200000, "services": [{"namespace": "ns", "name": name}]}),
+        ],
+    })
+    monkeypatch.setattr(manager.time, "sleep", lambda _seconds: None)
+    stopped = script_registry_client(monkeypatch)
+
+    with pytest.raises(RuntimeError) as error:
+        manager.delete_test_services(console, "ns", [name])
+    message = str(error.value)
+    assert f"Polaris re-created instances of ns/{name} after deletion" in message
+    assert "127.0.0.1:1 (instance-1)" in message
+    assert "stopped 1 process(es) and they came back" in message
+    assert [process.pid for process, _ in stopped] == [4242]
+
+
+def test_delete_test_services_reports_a_service_recreated_from_another_host(monkeypatch):
+    console = "http://127.0.0.1:8090"
+    name = "a2a-provider-20261116180942110"
+    instance = {
+        "id": "instance-1",
+        "namespace": "ns",
+        "service": name,
+        "host": "10.9.9.9",
+        "port": 1,
+    }
+    script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            (400, {
+                "code": 400204,
+                "responses": [
+                    {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+                ],
+            }),
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+            (400, {
+                "code": 400204,
+                "responses": [
+                    {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+                ],
+            }),
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": [instance]}),
+        ],
+        ("POST", f"{console}/naming/v1/instances/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/services"): [
+            (200, {"code": 200000, "services": [{"namespace": "ns", "name": name}]}),
+        ],
+    })
+    monkeypatch.setattr(manager.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(manager, "is_local_address", lambda host: False)
+    ticking_clock(monkeypatch)
+
+    with pytest.raises(RuntimeError) as error:
+        manager.delete_test_services(console, "ns", [name])
+    message = str(error.value)
+    assert f"Polaris still holds instances for ns/{name} after 60s" in message
+    assert "10.9.9.9:1 (instance-1)" in message
+    assert "not this machine" in message
+
+
+def test_delete_test_services_retries_only_services_that_still_own_instances(monkeypatch):
+    console = "http://127.0.0.1:8090"
+    deleted = "quickstart-provider-20261112152634723"
+    blocked = "mcp-provider-20261112152634724"
+    calls = script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            (400, {
+                "code": 400000,
+                "responses": [
+                    {"code": 200000, "service": {"name": deleted, "namespace": "ns"}},
+                    {"code": 400204, "service": {"name": blocked, "namespace": "ns"}},
+                ],
+            }),
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": []}),
+        ],
+    })
+    monkeypatch.setattr(manager.time, "sleep", lambda _seconds: None)
+
+    assert manager.delete_test_services(console, "ns", [deleted, blocked]) == [
+        deleted,
+        blocked,
+    ]
+    assert [request.full_url for request in calls] == [
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/instances?namespace=ns&service={blocked}",
+        f"{console}/naming/v1/services/delete",
+    ]
+
+
+def test_delete_test_services_reports_instances_that_keep_coming_back(monkeypatch):
+    console = "http://127.0.0.1:8090"
+    name = "a2a-provider-20261116180942110"
+    calls = script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            (400, {
+                "code": 400204,
+                "responses": [
+                    {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+                ],
+            }),
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": [{
+                "id": "instance-1",
+                "namespace": "ns",
+                "service": name,
+                "host": "172.16.0.14",
+                "port": 1,
+            }]}),
+        ],
+        ("POST", f"{console}/naming/v1/instances/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+    })
+    monkeypatch.setattr(manager.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(manager, "is_local_address", lambda host: False)
+    ticking_clock(monkeypatch)
+
+    with pytest.raises(RuntimeError) as error:
+        manager.delete_test_services(console, "ns", [name])
+    message = str(error.value)
+    assert f"Polaris still holds instances for ns/{name} after 60s" in message
+    assert "172.16.0.14:1 (instance-1)" in message
+    assert "not this machine" in message
+    assert len(calls) == 35
+
+
+def test_delete_test_services_stops_the_process_that_re_registers_within_the_retry(
+    monkeypatch,
+):
+    console = "http://127.0.0.1:8090"
+    name = "mcp-provider-20261116180945848"
+    instance = {
+        "id": "instance-1",
+        "namespace": "ns",
+        "service": name,
+        "host": "127.0.0.1",
+        "port": 18080,
+        "health_check": {"heartbeat": {"ttl": 1}},
+    }
+    refused = (400, {
+        "code": 400204,
+        "responses": [
+            {"code": 400204, "service": {"name": name, "namespace": "ns"}},
+        ],
+    })
+    deleted = (200, {"code": 200000, "responses": [{"code": 200000}]})
+    calls = script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            refused,
+            refused,
+            deleted,
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": [instance]}),
+        ],
+        ("POST", f"{console}/naming/v1/instances/delete"): [
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/services"): [
+            (200, {"code": 200000, "services": []}),
+        ],
+    })
+    clock = fake_clock(monkeypatch)
+    stopped = script_registry_client(monkeypatch)
+
+    assert manager.delete_test_services(console, "ns", [name]) == [name]
+    assert [process.pid for process, _ in stopped] == [4242]
+    assert [request.full_url for request in calls] == [
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/instances?namespace=ns&service={name}",
+        f"{console}/naming/v1/instances/delete",
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/instances?namespace=ns&service={name}",
+        f"{console}/naming/v1/instances/delete",
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/services?namespace=ns",
+        f"{console}/naming/v1/services?namespace=ns",
+        f"{console}/naming/v1/services?namespace=ns",
+    ]
+    assert clock[0] == 20.0
+
+
+def test_delete_test_services_retries_every_name_when_a_refusal_has_no_name(monkeypatch):
+    console = "http://127.0.0.1:8090"
+    deleted = "quickstart-provider-20261112152634723"
+    blocked = "mcp-provider-20261112152634724"
+    calls = script_console(monkeypatch, {
+        ("POST", f"{console}/naming/v1/services/delete"): [
+            (400, {
+                "code": 400000,
+                "responses": [
+                    {"code": 200000, "service": {"name": deleted, "namespace": "ns"}},
+                    {"code": 400204},
+                ],
+            }),
+            (200, {"code": 200000, "responses": [{"code": 200000}]}),
+        ],
+        ("GET", f"{console}/naming/v1/instances"): [
+            (200, {"code": 200000, "instances": []}),
+        ],
+    })
+    monkeypatch.setattr(manager.time, "sleep", lambda _seconds: None)
+
+    assert manager.delete_test_services(console, "ns", [deleted, blocked]) == [
+        deleted,
+        blocked,
+    ]
+    assert [request.full_url for request in calls] == [
+        f"{console}/naming/v1/services/delete",
+        f"{console}/naming/v1/instances?namespace=ns&service={deleted}",
+        f"{console}/naming/v1/instances?namespace=ns&service={blocked}",
+        f"{console}/naming/v1/services/delete",
+    ]
+
+
+def test_delete_test_services_reports_http_error_body(monkeypatch):
+    def fake_urlopen(request, timeout=None):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            502,
+            "Bad Request",
+            {
+                "X-Polaris-Code": "400204",
+                "X-Polaris-Message": "services still own instances",
+            },
+            io.BytesIO(b"<html>proxy error</html>"),
+        )
+
+    monkeypatch.setattr(manager.urllib.request, "urlopen", fake_urlopen)
+
+    with pytest.raises(RuntimeError) as error:
+        manager.delete_test_services(
+            "http://127.0.0.1:8090", "ns", ["quickstart-provider-20261112152634723"],
+        )
+    message = str(error.value)
+    assert "POST http://127.0.0.1:8090/naming/v1/services/delete" in message
+    assert "HTTP 502" in message
+    assert "code=400204" in message
+    assert "body=<html>proxy error</html>" in message
 
 
 def test_cleanup_does_not_follow_runtime_or_log_symlinks(example_tree, tmp_path):
@@ -1650,6 +2253,148 @@ def test_cleanup_stops_owned_process_and_keeps_other_demo_alive(example_tree):
             if process.poll() is None:
                 process.terminate()
             process.communicate(timeout=5)
+
+
+def process_listing_is_permitted():
+    try:
+        list(psutil.process_iter())
+    except (psutil.Error, OSError):
+        return False
+    return True
+
+
+def test_untracked_demo_processes_match_selected_demos_and_their_fixtures(
+    example_tree, monkeypatch,
+):
+    selected = example_tree / "mcp"
+    selected.mkdir()
+    other = example_tree / "sdkconfig/code"
+    fixtures = manager.INTEGRATION / "fixtures"
+    fixtures.mkdir(parents=True)
+    for path in (
+        selected / "main.py",
+        other / "main.py",
+        fixtures / "mcp.py",
+        fixtures / "cache_expiry.py",
+    ):
+        path.write_text("", encoding="utf-8")
+
+    class FakeProcess:
+        def __init__(self, pid, command, cwd=REPO):
+            self.pid = pid
+            self.command = command
+            self._cwd = cwd
+
+        def cmdline(self):
+            return list(self.command)
+
+        def cwd(self):
+            return str(self._cwd)
+
+    processes = [
+        FakeProcess(101, ["python3.12", str(selected / "main.py")]),
+        FakeProcess(102, ["python3.12", str(other / "main.py")]),
+        FakeProcess(103, ["python3.12", str(fixtures / "mcp.py")]),
+        FakeProcess(104, ["python3.12", str(fixtures / "cache_expiry.py")]),
+        FakeProcess(105, ["/usr/bin/vim", str(selected / "main.py")]),
+        FakeProcess(106, ["python3.12", str(selected / "missing.py")]),
+        FakeProcess(107, ["python3.12", "-c", "import time; time.sleep(30)"]),
+        FakeProcess(108, ["python3.12", "main.py"], cwd=selected),
+        FakeProcess(os.getpid(), ["python3.12", str(selected / "main.py")]),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda: iter(processes))
+
+    tracked = [(FakeProcess(101, []), "record")]
+    found = manager.untracked_demo_processes([selected], ["mcp"], tracked)
+    assert [process.pid for process, _ in found] == [103, 108]
+
+
+@pytest.mark.skipif(
+    not process_listing_is_permitted(),
+    reason="process listing is not permitted",
+)
+def test_cleanup_stops_untracked_demo_process_of_the_selected_scenario(
+    example_tree, capsys,
+):
+    selected = example_tree / "sdkconfig/code"
+    other = example_tree / "sdkconfig/file"
+
+    def start(directory):
+        (directory / "demo.py").write_text(
+            "import time\nprint('ready', flush=True)\ntime.sleep(30)\n",
+            encoding="utf-8",
+        )
+        process = subprocess.Popen(
+            [sys.executable, str(directory / "demo.py")], cwd=REPO,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        assert process.stdout.readline() == "ready\n"
+        return process
+
+    untracked, unrelated = start(selected), start(other)
+    try:
+        assert manager.cleanup(
+            selected, SimpleNamespace(force=True, dry_run=False)
+        ) == 0
+        untracked.wait(timeout=5)
+        assert not psutil.pid_exists(untracked.pid)
+        assert unrelated.poll() is None
+        assert f"Process: {untracked.pid} (no record)" in capsys.readouterr().out
+    finally:
+        for process in (untracked, unrelated):
+            if process.poll() is None:
+                process.terminate()
+            process.communicate(timeout=5)
+
+
+def test_cleanup_reports_records_that_no_longer_match(example_tree, capsys):
+    selected = example_tree / "sdkconfig/code"
+    records = manager.RUNTIME_ROOT / "sdkconfig/code" / "processes"
+    records.mkdir(parents=True)
+    process = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"], cwd=REPO,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        (records / f"{process.pid}.json").write_text(json.dumps({
+            "pid": process.pid,
+            "created": 0,
+            "command": psutil.Process(process.pid).cmdline(),
+            "entry": str(selected / "main.py"),
+        }), encoding="utf-8")
+        assert manager.cleanup(
+            selected, SimpleNamespace(force=True, dry_run=False)
+        ) == 0
+        output = capsys.readouterr().out
+        assert "Stale record:" in output
+        assert "PID reused by another process" in output
+        assert process.poll() is None
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.communicate(timeout=5)
+
+
+def test_cleanup_fails_when_an_owned_process_survives(example_tree, monkeypatch):
+    selected = example_tree / "sdkconfig/code"
+    owner = manager.RUNTIME_ROOT / "sdkconfig/code"
+    code = ("import signal, time; from integration._runtime import track_process; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            f"track_process({str(owner)!r}, {str(selected / 'main.py')!r}); "
+            "print('ready', flush=True); time.sleep(30)")
+    process = subprocess.Popen([sys.executable, "-c", code], cwd=REPO,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert process.stdout.readline() == "ready\n"
+    monkeypatch.setattr(
+        psutil, "wait_procs", lambda procs, timeout=None: ([], list(procs))
+    )
+    monkeypatch.setattr(psutil.Process, "kill", lambda self: None)
+    try:
+        with pytest.raises(RuntimeError, match="Failed to stop integration processes"):
+            manager.cleanup(selected, SimpleNamespace(force=True, dry_run=False))
+    finally:
+        os.kill(process.pid, signal.SIGKILL)
+        process.communicate(timeout=5)
 
 
 def test_group_selection_runs_each_demo_once():

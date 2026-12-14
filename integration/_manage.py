@@ -16,13 +16,17 @@
 """Run, inspect and clean offline and real-service integration scenarios."""
 
 import argparse
+import ipaddress
 import json
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -36,6 +40,14 @@ SCENARIOS = INTEGRATION / "scenarios"
 LOG_ROOT = INTEGRATION / ".logs"
 RUNTIME_ROOT = INTEGRATION / ".runtime"
 TERMINATE_GRACE_SECONDS = 10
+SERVICE_EXISTED_INSTANCES_CODE = 400204
+SERVICE_DELETE_RETRY_SECONDS = 60
+SERVICE_DELETE_RETRY_INTERVAL = 5
+SERVICE_DELETE_VERIFY_SECONDS = 60
+SERVICE_DELETE_VERIFY_ROUNDS = 2
+SERVICE_DELETE_SETTLE_MAX = 30
+DEFAULT_INSTANCE_TTL = 5
+DEFAULT_REGISTRY_PORT = 8091
 SERVICE_SCENARIO_ALIASES = {
     "quickstart/provider": "quickstart",
     "quickstart/consumer": "quickstart",
@@ -346,13 +358,60 @@ def cleanup_namespaces():
     return [DEFAULT_E2E_NAMESPACE, LEGACY_E2E_NAMESPACE]
 
 
+def console_error_detail(status, headers, payload):
+    """Describe a Polaris console response that carries no JSON body."""
+    parts = [f"HTTP {status}"]
+    for header, label in (
+        ("X-Polaris-Code", "code"),
+        ("X-Polaris-Message", "message"),
+    ):
+        value = headers.get(header) if headers else None
+        if value:
+            parts.append(f"{label}={value}")
+    body = payload.decode("utf-8", errors="replace").strip()
+    if body:
+        parts.append(f"body={body}")
+    return " ".join(parts)
+
+
+def console_json(request, timeout):
+    """Call the Polaris console API and return its decoded JSON body.
+
+    Polaris derives the HTTP status from its business code (``code / 1000``),
+    so a refused write arrives as HTTP 4xx with a JSON body that still carries
+    the per-item results.
+    """
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status, headers, payload = response.status, None, response.read()
+    except urllib.error.HTTPError as error:
+        with error:
+            status, headers, payload = error.code, error.headers, error.read()
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError(
+            f"Polaris console {request.get_method()} {request.full_url} "
+            f"failed: {console_error_detail(status, headers, payload)}"
+        ) from error
+
+
+def service_token():
+    return os.getenv("POLARIS_E2E_SERVICE_TOKEN") or os.getenv(
+        "POLARIS_SERVICE_TOKEN", ""
+    )
+
+
 def test_services(namespace=None):
     """List only services created by this repository's real-service tests."""
     address = console_address()
     namespace = namespace or e2e_namespace()
-    token = os.getenv("POLARIS_E2E_SERVICE_TOKEN") or os.getenv(
-        "POLARIS_SERVICE_TOKEN", ""
-    )
+    return address, namespace, list_test_services(address, namespace)
+
+
+def list_test_services(address, namespace):
+    """Return the E2E service names Polaris lists in one namespace."""
+    token = service_token()
     url = (
         f"{address}/naming/v1/services?"
         f"namespace={urllib.parse.quote(namespace)}"
@@ -361,11 +420,10 @@ def test_services(namespace=None):
         url,
         headers={"X-Polaris-Token": token} if token else {},
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        body = json.loads(response.read().decode("utf-8"))
+    body = console_json(request, timeout=10)
     if body.get("code") != 200000:
         raise RuntimeError(f"Polaris service query failed: {body}")
-    return address, namespace, [
+    return [
         item["name"]
         for item in body.get("services", [])
         if item.get("namespace") == namespace
@@ -383,26 +441,307 @@ def test_services_for_cleanup():
     return address, services
 
 
-def delete_test_services(address, namespace, names):
-    """Delete only named services created by real-service tests."""
-    if not names:
-        return []
-    token = os.getenv("POLARIS_E2E_SERVICE_TOKEN") or os.getenv(
-        "POLARIS_SERVICE_TOKEN", ""
+def service_instances(address, namespace, name):
+    """Return the instances Polaris still holds for one service."""
+    token = service_token()
+    url = (
+        f"{address}/naming/v1/instances?"
+        f"namespace={urllib.parse.quote(namespace)}"
+        f"&service={urllib.parse.quote(name)}"
     )
     request = urllib.request.Request(
-        f"{address}/naming/v1/services/delete",
+        url,
+        headers={"X-Polaris-Token": token} if token else {},
+    )
+    body = console_json(request, timeout=10)
+    if body.get("code") != 200000:
+        raise RuntimeError(
+            f"Polaris instance query failed for {namespace}/{name}: {body}"
+        )
+    return [item for item in body.get("instances", []) if item.get("id")]
+
+
+def describe_instance(item):
+    """Return one instance as ``host:port (id)`` for operator-facing messages."""
+    return f"{item.get('host')}:{item.get('port')} ({item.get('id')})"
+
+
+def instance_ttl(item):
+    """Return the heartbeat TTL Polaris reports for one instance."""
+    check = item.get("healthCheck") or item.get("health_check") or {}
+    heartbeat = check.get("heartbeat") or {}
+    ttl = heartbeat.get("ttl")
+    return ttl if isinstance(ttl, int) and ttl > 0 else DEFAULT_INSTANCE_TTL
+
+
+def is_heartbeating_instance(item):
+    """Return whether a live process is expected to keep one instance alive."""
+    check = item.get("healthCheck") or item.get("health_check") or {}
+    enabled = item.get("enableHealthCheck", item.get("enable_health_check", True))
+    return bool(item.get("healthy")) and enabled is not False and "heartbeat" in check
+
+
+def settle_seconds(instances):
+    """Return how long a deleted instance takes to reappear if it is still owned.
+
+    The SDK sends one heartbeat per TTL and re-registers after two of them fail
+    with ``NotFoundResource``.
+    """
+    ttl = max(map(instance_ttl, instances), default=DEFAULT_INSTANCE_TTL)
+    return min(2 * ttl + 5, SERVICE_DELETE_SETTLE_MAX)
+
+
+def registry_addresses():
+    """Return the ``(host, port)`` pairs the SDK connects to."""
+    configured = (
+        os.getenv("POLARIS_SERVER_ADDRESS")
+        or os.getenv("POLARIS_SERVER_ADDRESSES", "")
+    )
+    addresses = []
+    for item in configured.split(","):
+        host, separator, port = item.strip().rpartition(":")
+        if separator and port.isdigit():
+            addresses.append((host.strip("[]"), int(port)))
+    if not addresses:
+        console = os.getenv("POLARIS_CONSOLE_ADDRESS", "")
+        host = urllib.parse.urlsplit(console).hostname if console else ""
+        if host:
+            addresses.append((host, DEFAULT_REGISTRY_PORT))
+    return addresses
+
+
+def registry_client_processes():
+    """Return local processes that hold a connection to the Polaris registry.
+
+    Returns ``None`` when the registry address or the local connections cannot
+    be inspected.
+    """
+    targets = set()
+    for host, port in registry_addresses():
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            continue
+        targets.update((info[4][0], info[4][1]) for info in infos)
+    if not targets:
+        return None
+    try:
+        connections = psutil.net_connections(kind="inet")
+    except (psutil.Error, OSError):
+        return None
+    pids = {
+        connection.pid
+        for connection in connections
+        if connection.pid
+        and connection.raddr
+        and (connection.raddr.ip, connection.raddr.port) in targets
+    }
+    processes = []
+    for pid in sorted(pids):
+        try:
+            processes.append(psutil.Process(pid))
+        except psutil.Error:
+            continue
+    return processes
+
+
+def _ip_address(value):
+    try:
+        address = ipaddress.ip_address(str(value).split("%", 1)[0])
+    except ValueError:
+        return None
+    return address.ipv4_mapped or address
+
+
+def is_local_address(host):
+    """Return whether one instance host is configured on this machine."""
+    candidate = _ip_address(host)
+    if candidate is None:
+        return False
+    try:
+        interfaces = psutil.net_if_addrs()
+    except (psutil.Error, OSError):
+        return False
+    for entries in interfaces.values():
+        for entry in entries:
+            if entry.family not in (socket.AF_INET, socket.AF_INET6):
+                continue
+            if _ip_address(entry.address) == candidate:
+                return True
+    return False
+
+
+def stop_re_registering_processes(instances):
+    """Stop the local processes that can re-register the given instances.
+
+    Returns the stopped processes and notes about registry clients left alone.
+    """
+    hosts = sorted({str(item.get("host")) for item in instances})
+    if not hosts:
+        return [], ["the re-created service lists no instance yet"]
+    if not any(is_local_address(host) for host in hosts):
+        return [], [f"instances are registered from {', '.join(hosts)}, not this machine"]
+    clients = registry_client_processes()
+    if clients is None:
+        return [], ["cannot inspect local connections to the Polaris registry"]
+    protected = protected_pids()
+    candidates, notes = [], []
+    for process in clients:
+        if process.pid in protected:
+            continue
+        try:
+            command = process.cmdline()
+        except (psutil.Error, OSError):
+            continue
+        if (
+            command
+            and Path(command[0]).name.lower().startswith("python")
+            and any("polaris" in part for part in command)
+        ):
+            candidates.append(process)
+        else:
+            notes.append(
+                f"registry client {process.pid} ({' '.join(command)}) was left running"
+            )
+    for process in candidates:
+        print(
+            "Stopping process holding registered instances: "
+            f"{process.pid} ({describe_process(process)})",
+            flush=True,
+        )
+    survivors = stop_processes([(process, None) for process in candidates])
+    if survivors:
+        raise RuntimeError(
+            "Failed to stop processes holding registered instances: "
+            + ", ".join(
+                f"{process.pid} ({describe_process(process)})"
+                for process in survivors
+            )
+        )
+    return candidates, notes
+
+
+def delete_service_instances(address, namespace, name, instances):
+    """Delete instances of one service and return the failures Polaris reported."""
+    if not instances:
+        return []
+    request = urllib.request.Request(
+        f"{address}/naming/v1/instances/delete",
         data=json.dumps(
-            [{"namespace": namespace, "name": name} for name in names]
+            [
+                {"id": item["id"], "namespace": namespace, "service": name}
+                for item in instances
+            ]
         ).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "X-Polaris-Token": token,
+            "X-Polaris-Token": service_token(),
         },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
-        body = json.loads(response.read().decode("utf-8"))
+    body = console_json(request, timeout=20)
+    responses = body.get("responses")
+    if not isinstance(responses, list) or not responses:
+        return [] if body.get("code") == 200000 else [body]
+    return [item for item in responses if item.get("code") != 200000]
+
+
+def re_registration_error(namespace, names, instances, stopped, notes):
+    """Return the error for instances that a live process keeps registering."""
+    details = "; ".join(
+        f"{name} -> {', '.join(map(describe_instance, items))}"
+        for name, items in instances.items()
+        if items
+    )
+    reason = (
+        f"stopped {len(stopped)} process(es) and they came back"
+        if stopped
+        else "no local process could be stopped"
+    )
+    return RuntimeError(
+        f"Polaris re-created instances of {namespace}/{', '.join(names)} "
+        "after deletion"
+        + (f": {details}" if details else "")
+        + f"; {reason}"
+        + (f"; {'; '.join(notes)}" if notes else "")
+    )
+
+
+def delete_services_removing_instances(address, namespace, names, deadline):
+    """Delete the named services and return their leftover instances.
+
+    Polaris refuses to delete a service that still owns instances
+    (``ServiceExistedInstances``, returned as HTTP 400). The server never
+    removes an instance whose process was killed -- the health check only marks
+    it unhealthy -- so delete those instances explicitly. Healthy instances are
+    still being heartbeated by a live process, which re-registers them after a
+    deletion and would recreate the service: stop the local process holding the
+    registry connection before deleting them.
+
+    Returns the removed instances, the stopped processes and whether a live
+    instance had no local owner that could be stopped.
+    """
+    removed, cleaned, stopped, instance_failures = [], set(), [], []
+    notes, seen_notes, unresolved_live = [], set(), False
+    while True:
+        body = request_delete_services(address, namespace, names)
+        pending = services_with_instances(body, names)
+        if not pending:
+            break
+        blocking = {
+            name: service_instances(address, namespace, name) for name in pending
+        }
+        if time.monotonic() >= deadline:
+            details = [
+                f"{name} -> {', '.join(map(describe_instance, items))}"
+                for name, items in blocking.items()
+                if items
+            ]
+            raise RuntimeError(
+                f"Polaris still holds instances for "
+                f"{namespace}/{', '.join(pending)} after "
+                f"{SERVICE_DELETE_RETRY_SECONDS}s"
+                + (f": {'; '.join(details)}" if details else "")
+                + (
+                    f"; instance deletion failed: {instance_failures}"
+                    if instance_failures
+                    else ""
+                )
+                + (f"; {'; '.join(notes)}" if notes else "")
+                + "; stop the processes that keep registering them and retry"
+            )
+        reappeared = [name for name in pending if name in cleaned]
+        hunt = {
+            item["id"]: item
+            for name, items in blocking.items()
+            for item in items
+            if is_heartbeating_instance(item) or name in reappeared
+        }
+        if hunt:
+            newly_stopped, notes = stop_re_registering_processes(hunt.values())
+            stopped.extend(newly_stopped)
+            unresolved_live = not newly_stopped
+            for note in notes:
+                if note not in seen_notes:
+                    seen_notes.add(note)
+                    print(note, flush=True)
+        cleaned.update(pending)
+        removed.extend(item for items in blocking.values() for item in items)
+        instance_failures = [
+            failure
+            for name, items in blocking.items()
+            for failure in delete_service_instances(address, namespace, name, items)
+        ]
+        print(
+            f"Polaris refused to delete {len(pending)} service(s) in {namespace} "
+            f"that still own instances; deleted "
+            f"{sum(len(items) for items in blocking.values())} leftover "
+            f"instance(s) and retrying ...",
+            flush=True,
+        )
+        if instance_failures:
+            print(f"Instance deletion failures: {instance_failures}", flush=True)
+        time.sleep(SERVICE_DELETE_RETRY_INTERVAL)
     if body.get("code") != 200000:
         raise RuntimeError(f"Polaris service deletion failed: {body}")
     failures = [
@@ -414,7 +753,98 @@ def delete_test_services(address, namespace, names):
         raise RuntimeError(
             f"Polaris service deletion partially failed: {failures}"
         )
-    return names
+    return removed, stopped, unresolved_live
+
+
+def wait_for_recreated(address, namespace, names, seconds):
+    """Poll the namespace and return the named services that came back."""
+    deadline = time.monotonic() + seconds
+    while True:
+        listed = set(list_test_services(address, namespace))
+        recreated = [name for name in names if name in listed]
+        if recreated or time.monotonic() >= deadline:
+            return recreated
+        time.sleep(SERVICE_DELETE_RETRY_INTERVAL)
+
+
+def delete_test_services(address, namespace, names):
+    """Delete only named services created by real-service tests.
+
+    Deleting instances that a live process still owns only makes it re-register
+    them and recreate the service. The first pass stops the local process that
+    holds the registry connection; when no such process can be found, keep
+    polling for a re-created service for a longer window, stop whatever came
+    back and delete again.
+    """
+    if not names:
+        return []
+    recreated, instances, stopped, notes = [], {}, [], []
+    for _round in range(SERVICE_DELETE_VERIFY_ROUNDS):
+        deadline = time.monotonic() + SERVICE_DELETE_RETRY_SECONDS
+        removed, newly_stopped, unresolved_live = delete_services_removing_instances(
+            address, namespace, names, deadline
+        )
+        stopped.extend(newly_stopped)
+        if not removed:
+            return names
+        window = (
+            SERVICE_DELETE_VERIFY_SECONDS
+            if unresolved_live
+            else settle_seconds(removed)
+        )
+        recreated = wait_for_recreated(address, namespace, names, window)
+        if not recreated:
+            return names
+        instances = {
+            name: service_instances(address, namespace, name) for name in recreated
+        }
+        newly_stopped, notes = stop_re_registering_processes(
+            item for items in instances.values() for item in items
+        )
+        stopped.extend(newly_stopped)
+    raise re_registration_error(namespace, recreated, instances, stopped, notes)
+
+
+def request_delete_services(address, namespace, names):
+    """Send one batch delete request for the named services."""
+    request = urllib.request.Request(
+        f"{address}/naming/v1/services/delete",
+        data=json.dumps(
+            [{"namespace": namespace, "name": name} for name in names]
+        ).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "X-Polaris-Token": service_token(),
+        },
+        method="POST",
+    )
+    return console_json(request, timeout=20)
+
+
+def services_with_instances(body, names):
+    """Return the services Polaris refused because they still own instances."""
+    refused = [
+        item
+        for item in body.get("responses", [])
+        if item.get("code") == SERVICE_EXISTED_INSTANCES_CODE
+    ]
+    if not refused:
+        if body.get("code") == SERVICE_EXISTED_INSTANCES_CODE:
+            return list(names)
+        return []
+    matched = [response_service_name(item) for item in refused]
+    if all(matched):
+        return matched
+    # A refusal without a name must not hide its service: deleting a service
+    # that is already gone succeeds, so retry every name instead.
+    return list(names)
+
+
+def response_service_name(item):
+    """Return the service name carried by one batch delete response item."""
+    service = item.get("service")
+    name = service.get("name") if isinstance(service, dict) else None
+    return name if isinstance(name, str) else ""
 
 
 def show_logs(scope, args):
@@ -483,7 +913,39 @@ def _process_record_roots(directory):
     return (RUNTIME_ROOT / demo,)
 
 
+def recorded_process(record):
+    """Return the recorded process and why it must not be signalled, if any."""
+    try:
+        data = json.loads(record.read_text(encoding="utf-8"))
+        process = psutil.Process(data["pid"])
+    except psutil.NoSuchProcess:
+        return None, None
+    except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+        return None, "record cannot be validated"
+    try:
+        if process.pid in (os.getpid(), os.getppid()):
+            return process, "cleanup process"
+        if process.status() == psutil.STATUS_ZOMBIE:
+            return (
+                process,
+                f"zombie process; parent {process.ppid()} has not reaped it",
+            )
+        entry = Path(data["entry"])
+        if not (contained(entry, EXAMPLES) or contained(entry, INTEGRATION)):
+            return process, "entry outside the repository"
+        if abs(process.create_time() - data["created"]) > 0.01:
+            return process, "PID reused by another process"
+        if process.cmdline() != data["command"]:
+            return process, "command line changed"
+    except psutil.NoSuchProcess:
+        return None, None
+    except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+        return process, "record cannot be validated"
+    return process, None
+
+
 def owned_processes(scope):
+    """Return recorded processes to stop and records that no longer match."""
     found, stale = {}, []
     for directory in directories(scope):
         for owner in _process_record_roots(directory):
@@ -495,43 +957,151 @@ def owned_processes(scope):
             ):
                 continue
             for record in records.glob("*.json"):
-                try:
-                    data = json.loads(record.read_text(encoding="utf-8"))
-                    process = psutil.Process(data["pid"])
-                    entry = Path(data["entry"])
-                    valid_entry = contained(entry, EXAMPLES) or contained(
-                        entry, INTEGRATION
-                    )
-                    if (
-                        process.pid in (os.getpid(), os.getppid())
-                        or not valid_entry
-                        or abs(process.create_time() - data["created"]) > 0.01
-                        or process.cmdline() != data["command"]
-                    ):
-                        stale.append(record)
-                        continue
+                process, reason = recorded_process(record)
+                if reason:
+                    stale.append((record, reason))
+                elif process is not None:
                     found[process.pid] = (process, record)
-                except (
-                    OSError,
-                    ValueError,
-                    KeyError,
-                    TypeError,
-                    psutil.Error,
-                ):
-                    stale.append(record)
     return list(found.values()), stale
+
+
+def fixture_label(path):
+    """Return the scenario label that owns one integration fixture script."""
+    stem = Path(path).stem
+    for candidate in (stem, stem.replace("_", "/")):
+        if candidate in VERIFIERS or candidate in GROUPS:
+            return SERVICE_SCENARIO_ALIASES.get(candidate, candidate).replace("/", "-")
+    return None
+
+
+def demo_script(process, arguments, selected_directories, labels):
+    """Return the selected demo script one process is running, if any."""
+    fixtures = (INTEGRATION / "fixtures").resolve()
+    for argument in arguments:
+        if not argument.endswith(".py"):
+            continue
+        try:
+            path = Path(argument)
+            if not path.is_absolute():
+                path = Path(process.cwd()) / path
+            path = path.resolve()
+        except (OSError, psutil.Error):
+            continue
+        if not path.is_file():
+            continue
+        if any(contained(path, directory.resolve()) for directory in selected_directories):
+            return path
+        if contained(path, fixtures) and fixture_label(path) in labels:
+            return path
+    return None
+
+
+def untracked_demo_processes(selected_directories, labels, tracked):
+    """Return live demo processes of the selected scenarios without a record.
+
+    A record disappears when an earlier cleanup removed the runtime directory,
+    so match narrowly instead: a Python process running a script below a
+    selected demo directory or one of the fixtures those scenarios own.
+    """
+    owned = {process.pid for process, _ in tracked}
+    protected = protected_pids()
+    try:
+        candidates = list(psutil.process_iter())
+    except (psutil.Error, OSError) as error:
+        print(f"Cannot list processes to find untracked demos: {error}")
+        return []
+    found = []
+    for process in candidates:
+        if process.pid in owned or process.pid in protected:
+            continue
+        try:
+            command = process.cmdline()
+        except (psutil.Error, OSError):
+            continue
+        if not command or not Path(command[0]).name.lower().startswith("python"):
+            continue
+        script = demo_script(process, command[1:], selected_directories, labels)
+        if script is not None:
+            found.append((process, script))
+    return found
+
+
+def describe_process(process):
+    """Return one process command line for operator-facing messages."""
+    try:
+        return " ".join(process.cmdline()) or process.name()
+    except (psutil.Error, OSError):
+        return str(process.pid)
+
+
+def protected_pids():
+    """Return the PIDs of this cleanup and the processes that started it."""
+    protected = set()
+    try:
+        ancestor = psutil.Process()
+        while ancestor is not None:
+            protected.add(ancestor.pid)
+            ancestor = ancestor.parent()
+    except (psutil.Error, OSError):
+        pass
+    return protected
+
+
+def stop_processes(processes):
+    """Stop the given processes and their children, returning the survivors."""
+    targets = [process for process, _ in processes]
+    children = []
+    for process in targets:
+        try:
+            children.extend(process.children(recursive=True))
+        except (psutil.Error, OSError):
+            pass
+        try:
+            process.terminate()
+        except (psutil.Error, OSError):
+            pass
+    _, alive = psutil.wait_procs(targets, timeout=10)
+    for process in alive + children:
+        try:
+            process.terminate()
+        except (psutil.Error, OSError):
+            pass
+    _, alive = psutil.wait_procs(alive + children, timeout=2)
+    for process in alive:
+        try:
+            process.kill()
+        except (psutil.Error, OSError):
+            pass
+    psutil.wait_procs(alive, timeout=2)
+    survivors, seen = [], set()
+    for process in targets + children:
+        if process.pid in seen:
+            continue
+        seen.add(process.pid)
+        try:
+            if process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+                survivors.append(process)
+        except (psutil.Error, OSError):
+            continue
+    return survivors
 
 
 def cleanup(scope, args):
     scopes = [scope] if isinstance(scope, (str, Path)) else list(scope)
     processes = []
+    stale_records = []
     seen_processes = set()
+    seen_records = set()
     for current in scopes:
-        current_processes, _ = owned_processes(current)
+        current_processes, current_stale = owned_processes(current)
         for process, record in current_processes:
             if process.pid not in seen_processes:
                 seen_processes.add(process.pid)
                 processes.append((process, record))
+        for record, reason in current_stale:
+            if record not in seen_records:
+                seen_records.add(record)
+                stale_records.append((record, reason))
     keep_logs = getattr(args, "keep_logs", False)
     delete_services = getattr(args, "delete_services", False)
     target_paths = []
@@ -543,8 +1113,10 @@ def cleanup(scope, args):
             if directory not in seen_directories:
                 seen_directories.add(directory)
                 selected_directories.append(directory)
+    labels = []
     for directory in selected_directories:
         demo = _demo_name(directory)
+        labels.append(SERVICE_SCENARIO_ALIASES.get(demo, demo).replace("/", "-"))
         runtime_paths.extend(
             [
                 RUNTIME_ROOT / demo,
@@ -556,13 +1128,12 @@ def cleanup(scope, args):
                 RUNTIME_ROOT / demo,
             ]
         )
+    for process, _script in untracked_demo_processes(
+        selected_directories, labels, processes
+    ):
+        processes.append((process, None))
     if delete_services:
         address, services_by_namespace = test_services_for_cleanup()
-        labels = []
-        for directory in selected_directories:
-            demo = _demo_name(directory)
-            demo = SERVICE_SCENARIO_ALIASES.get(demo, demo)
-            labels.append(demo.replace("/", "-"))
         services = {}
         for namespace, names in services_by_namespace.items():
             services[namespace] = [
@@ -575,7 +1146,12 @@ def cleanup(scope, args):
         target_paths = runtime_paths
     targets = [path for path in target_paths if path.exists() or path.is_symlink()]
     for process, record in processes:
-        print(f"Process: {process.pid} ({record})")
+        if record is None:
+            print(f"Process: {process.pid} (no record) {describe_process(process)}")
+        else:
+            print(f"Process: {process.pid} ({record})")
+    for record, reason in stale_records:
+        print(f"Stale record: {record} ({reason})")
     for path in targets:
         print(f"Directory: {path}")
     if services is not None:
@@ -609,29 +1185,15 @@ def cleanup(scope, args):
         if response.lower() not in ("y", "yes"):
             print("Cleanup cancelled. Use --force for noninteractive cleanup.")
             return 0
-    children = []
-    for process, _record in processes:
-        try:
-            try:
-                children.extend(process.children(recursive=True))
-            except (psutil.AccessDenied, PermissionError):
-                pass
-            process.terminate()
-        except psutil.NoSuchProcess:
-            pass
-    _, alive = psutil.wait_procs([process for process, _ in processes], timeout=10)
-    for process in alive + children:
-        try:
-            process.terminate()
-        except psutil.NoSuchProcess:
-            pass
-    _, alive = psutil.wait_procs(alive + children, timeout=2)
-    for process in alive:
-        try:
-            process.kill()
-        except psutil.NoSuchProcess:
-            pass
-    psutil.wait_procs(alive, timeout=2)
+    survivors = stop_processes(processes)
+    if survivors:
+        raise RuntimeError(
+            "Failed to stop integration processes: "
+            + ", ".join(
+                f"{process.pid} ({describe_process(process)})"
+                for process in survivors
+            )
+        )
     if services is not None:
         for namespace, names in services.items():
             for name in delete_test_services(address, namespace, names):
@@ -778,7 +1340,7 @@ def main():
                 f"{len(targets) - len(failed)} passed, {len(failed)} failed."
             )
         return bool(failed)
-    except (OSError, ValueError, psutil.Error) as error:
+    except (OSError, ValueError, RuntimeError, psutil.Error) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 
