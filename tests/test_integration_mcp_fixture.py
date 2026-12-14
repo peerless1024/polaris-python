@@ -110,6 +110,7 @@ def test_fixture_ordinary_provider_consumer_roundtrip(runtime, capsys, protocol,
     assert registration.protocol.value == protocol and registration.version.value == "v1"
     assert dict(registration.metadata) == {"mcp-server-name": "mcp", "mcp-protocol-version": "2025-06-18",
                                            "mcp-endpoint-path": path}
+    assert stub.contract.name == "mcp" and stub.contract.type == "mcp"
     assert [json.loads(item.content)["name"] for item in stub.contract.service_features] == result["features"]
     assert all(item.status == 0 for item in stub.contract.service_features)
     assert stub.calls[-1][1].id.value == "mcp-node" and not stub.instances
@@ -136,7 +137,10 @@ def test_fixture_rpc_failure_still_closes_context(runtime, monkeypatch, method):
 
 def test_fixture_contract_report_failure_warns_without_rolling_back_registration(runtime, monkeypatch, capsys):
     stub, contexts, warnings = runtime
-    stub.contract = response_pb2.Response(serviceContract={"namespace": "ns", "service": "mcp"}).serviceContract
+    stub.contract = response_pb2.Response(serviceContract={
+        "namespace": "ns", "service": "mcp", "name": "mcp", "type": "mcp",
+        "protocol": "mcp-streamable-http", "version": "v1",
+    }).serviceContract
     monkeypatch.setattr(stub, "ReportServiceContract",
                         AsyncMock(return_value=response_pb2.Response(code={"value": 500000})))
     assert run_fixture() == 0

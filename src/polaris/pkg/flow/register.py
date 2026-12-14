@@ -41,6 +41,11 @@ def _instance_key(request: InstanceRegisterRequest | InstanceDeRegisterRequest) 
     return request.namespace, request.service, request.host, request.port
 
 
+def server_answered(error: BaseException) -> bool:
+    """A Polaris response code proves the server finished handling the request."""
+    return isinstance(error, SDKError) and error.server_code is not None
+
+
 @dataclass
 class RegisterState:
     """Keep a private request snapshot and the tasks for one registered instance."""
@@ -68,9 +73,15 @@ class RegisterStateManager:
         self._min_register_interval = min_register_interval / 1000
         self._states: dict[InstanceKey, RegisterState] = {}
         self._locks: WeakValueDictionary[InstanceKey, asyncio.Lock] = WeakValueDictionary()
+        self._unsettled: set[InstanceKey] = set()
+        self._unsettled_ids: set[str] = set()
         self._closed = False
 
     def _key_for(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> InstanceKey:
+        if isinstance(request, InstanceRegisterRequest):
+            # A stale instance ID from a reused request must not move the lock to
+            # the old address; registration always targets the request address.
+            return _instance_key(request)
         if request.instance_id:
             for key, state in self._states.items():
                 if request.instance_id in state.instance_ids:
@@ -86,26 +97,67 @@ class RegisterStateManager:
             self._locks[key] = lock
         return lock
 
-    async def put(self, request: InstanceRegisterRequest) -> None:
-        """Replace an instance's schedule without creating duplicate heartbeat tasks."""
-        previous = self._states.pop(_instance_key(request), None)
-        if previous is not None:
-            await self._cancel([previous])
+    def mark_unsettled(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> None:
+        """Remember that a write for this instance may still commit on the server.
+
+        Nothing settles it later: the server batches writes to arbitrary workers and
+        keeps registrations and deletions in separate queues, so no later response
+        proves an earlier write has landed.
+        """
         if self._closed:
             return
-        state = RegisterState(copy.deepcopy(request), asyncio.get_running_loop().time())
-        state.instance_ids.add(request.instance_id)
-        self._states[_instance_key(request)] = state
-        state.heartbeat_task = asyncio.create_task(self._run_heartbeat(state))
-        base_logger.info(
-            "instance heartbeat task started namespace=%s service=%s host=%s port=%s ttl=%ss",
-            request.namespace, request.service, request.host, request.port, request.ttl,
-        )
+        key = _instance_key(request)
+        if key[2] and key[3]:
+            self._unsettled.add(key)
+        if request.instance_id:
+            self._unsettled_ids.add(request.instance_id)
+        state = self._states.get(key)
+        if state is not None:
+            self._unsettled_ids.update(state.instance_ids)
 
-    async def remove(
-        self, request: InstanceRegisterRequest | InstanceDeRegisterRequest,
-    ) -> InstanceRegisterRequest | None:
-        """Cancel heartbeats and pending re-registration by instance ID or address."""
+    def is_unsettled(self, request: InstanceRegisterRequest | InstanceDeRegisterRequest) -> bool:
+        """Report whether an earlier write for this instance may still commit."""
+        key = _instance_key(request)
+        if isinstance(request, InstanceRegisterRequest):
+            return key in self._unsettled
+        if not request.instance_id:
+            return key in self._unsettled
+        # An explicit ID wins unless it is known to belong to this address.
+        if request.instance_id in self._unsettled_ids:
+            return True
+        state = self._states.get(key)
+        return state is not None and request.instance_id in state.instance_ids and key in self._unsettled
+
+    async def put(self, request: InstanceRegisterRequest) -> None:
+        """Replace a managed instance's snapshot and resume heartbeats if requested."""
+        key = _instance_key(request)
+        if self._closed:
+            return
+        previous = self._states.get(key)
+        state = RegisterState(copy.deepcopy(request), asyncio.get_running_loop().time())
+        if previous is not None:
+            state.instance_ids.update(previous.instance_ids)
+        if request.instance_id:
+            state.instance_ids.add(request.instance_id)
+        # ID-only deregistration must find the address lock even when no heartbeat
+        # task exists, so every committed registration keeps its snapshot and IDs.
+        self._states[key] = state
+        if key in self._unsettled:
+            # Keep the IDs of an unsettled address unsettled after its state is forgotten.
+            self._unsettled_ids.update(state.instance_ids)
+        try:
+            if previous is not None:
+                await self._cancel([previous])
+        finally:
+            if request.auto_heartbeat and self._active(state):
+                state.heartbeat_task = asyncio.create_task(self._run_heartbeat(state))
+                base_logger.info(
+                    "instance heartbeat task started namespace=%s service=%s host=%s port=%s ttl=%ss",
+                    request.namespace, request.service, request.host, request.port, request.ttl,
+                )
+
+    async def stop(self, request: InstanceDeRegisterRequest) -> RegisterState | None:
+        """Stop background tasks and keep known IDs available for a deregistration retry."""
         key = self._key_for(request)
         state = self._states.get(key)
         if state is None:
@@ -113,15 +165,24 @@ class RegisterStateManager:
         # An explicit ID takes precedence over possibly stale address fields.
         if request.instance_id and request.instance_id not in state.instance_ids:
             return
-        self._states.pop(key)
+        stopped = RegisterState(state.request, state.first_register_time, instance_ids=state.instance_ids)
+        self._states[key] = stopped
         await self._cancel([state])
-        return state.request
+        return stopped
+
+    def forget(self, state: RegisterState) -> None:
+        """Remove the local registration after the server acknowledges deregistration."""
+        key = _instance_key(state.request)
+        if self._states.get(key) is state:
+            del self._states[key]
 
     async def close(self) -> None:
         """Stop and await all tasks before the SDK closes its connector."""
         self._closed = True
         states = list(self._states.values())
         self._states.clear()
+        self._unsettled.clear()
+        self._unsettled_ids.clear()
         await self._cancel(states)
 
     @staticmethod
@@ -195,10 +256,23 @@ class RegisterStateManager:
             await asyncio.sleep(delay)
         if not self._active(state):
             return
-        try:
-            response = await self._register(state.request)
+        # Explicit registration and deregistration use the same lock, so a
+        # stale snapshot cannot overtake an in-flight overwrite.
+        async with self.operation_lock(state.request):
+            if not self._active(state):
+                return
+            try:
+                response = await self._register(state.request)
+            except Exception as error:
+                if not server_answered(error):
+                    self.mark_unsettled(state.request)
+                logger.warning("instance re-registration failed for %s: %s",
+                               _instance_key(state.request), error)
+                return
             state.request.instance_id = response.instance_id
             state.instance_ids.add(response.instance_id)
+            if _instance_key(state.request) in self._unsettled:
+                self._unsettled_ids.add(response.instance_id)
             state.heartbeat_fail_count = 0
             state.re_register_count = 0
             base_logger.info(
@@ -206,5 +280,3 @@ class RegisterStateManager:
                 state.request.namespace, state.request.service,
                 state.request.host, state.request.port, response.instance_id,
             )
-        except Exception as error:
-            logger.warning("instance re-registration failed for %s: %s", _instance_key(state.request), error)

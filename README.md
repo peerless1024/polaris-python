@@ -91,6 +91,23 @@ Automatic re-registration runs after two consecutive `400202` responses and
 Deregistration stops heartbeat tasks before the RPC. Context destruction does not
 implicitly deregister instances.
 
+Registration and deregistration hold a per-address lock until the server answers.
+Every successful registration keeps its address and instance IDs, so a
+deregistration that carries only the instance ID waits behind an in-flight
+overwrite of that address.
+Cancelling an `async_` call, or letting `asyncio.wait_for` time out, only stops the
+caller from waiting: the write keeps running on the SDK loop and keeps the lock
+until the server answers.
+When the RPC ends without a server response, the outcome is unknown and the call
+raises `SDKError` with `result_unknown=True`; the address stays marked as
+unsettled.
+The instance stays unsettled for the lifetime of the context: the server may commit
+that write after any later one, and no later response proves it has landed.
+Later registrations and deregistrations for the same instance still run under the
+lock, but they raise `result_unknown=True` as well, even when the server answers.
+An explicit instance ID that does not belong to the address is never replaced by
+the instance registered at that address.
+
 ## Consumer
 
 Reuse one `ConsumerAPI` per context. Synchronous calls are `get_one_instance()`,

@@ -388,7 +388,7 @@ class GrpcConnection:
 
     async def register_instance(self, instance: service_pb2.Instance,
                                 auto_heartbeat: bool = False) -> response_pb2.Response:
-        """Register an instance using the headers sent by polaris-java."""
+        """Register an instance, allowing an early batch reply only when requested."""
         metadata = (("async-regis", "true"),) if auto_heartbeat else ()
         return await self._unary("RegisterInstance", instance, metadata)
 
