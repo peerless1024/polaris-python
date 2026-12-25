@@ -32,6 +32,17 @@ from polaris.pkg.config import stat_reporter as stat_reporter_config
 from polaris.pkg.model.service import GetOneInstanceRequest, RetStatus
 from polaris.plugin_manager import PluginType, register_plugin
 from .base import BaseStatReporter
+from .v2 import (
+    V2_PUSH_INSTANCE_TYPES,
+    V2PullExporter,
+    V2PushManager,
+    V2SelfMetrics,
+    V2WindowAggregator,
+    build_v2_labels,
+    normalize_v2_instance_type,
+    v2_ret_code,
+    v2_ret_code_mismatch,
+)
 
 LABELS = ("callee_namespace", "callee_service", "callee_method", "callee_instance",
           "callee_instance_type", "callee_result_code", "callee_result", "caller_labels",
@@ -83,15 +94,108 @@ class PrometheusReporter(BaseStatReporter):
         self._last_push_revision_log = None
         self._last_push_error = ""
         self._last_push_error_log = 0.0
+        self.report_version = self.config.report_version
+        self.v2_aggregator = None
+        self.v2_pull = None
+        self.v2_push = None
+        self.v2_self = None
+        self.v2_invalid_results = 0
+        self.v2_ret_code_mismatches = 0
+        self._v2_last_drop_log = {}
+        self._v2_last_ret_code_log = 0.0
+        if self.report_version == 2:
+            self.v2_aggregator = V2WindowAggregator(
+                capacity=self.config.window_capacity,
+                partition_by_minute=self.config.type == "push")
+            if self.config.type == "pull":
+                self.v2_pull = V2PullExporter()
+            else:
+                self.v2_push = V2PushManager(
+                    self,
+                    self.v2_aggregator,
+                    client_id=self.client_id,
+                    interval_ms=self.config.interval,
+                    queue_capacity=self.config.push_queue_capacity,
+                    request_timeout=self.config.push_request_timeout / 1000,
+                    initial_backoff=self.config.push_initial_backoff / 1000,
+                    max_backoff=self.config.push_max_backoff / 1000,
+                    max_retries=self.config.push_max_retries,
+                    shutdown_budget=self.config.push_shutdown_budget / 1000,
+                    address_provider=self._address,
+                    target_builder=self._v2_target_url,
+                    session_provider=lambda: self.session,
+                    logger=self.logger,
+                )
+            self.v2_self = V2SelfMetrics(
+                push_enabled=self.v2_push is not None,
+            )
 
     @property
     def port(self):
         """Return the shared admin port when mounted, otherwise the private one."""
         return self._admin_server.port if self._admin_server is not None else self._port
 
+    def _is_v2_result(self, result):
+        if self.config.type == "pull":
+            return True
+        return normalize_v2_instance_type(result.instance_type) in V2_PUSH_INSTANCE_TYPES
+
+    def _report_v2(self, result):
+        try:
+            result.validate()
+        except (SDKError, ValueError, OverflowError) as error:
+            self.v2_invalid_results += 1
+            self._log_v2_drop(f"invalid result: {error}", key="invalid-result")
+            return
+        if v2_ret_code_mismatch(result):
+            self.v2_ret_code_mismatches += 1
+            now = time.monotonic()
+            if now - self._v2_last_ret_code_log >= 30.0:
+                self._v2_last_ret_code_log = now
+                self.logger.warning(
+                    "[metrics][v2] normalized retCode raw=%s derived=%s service=%s",
+                    result.get_ret_code(), v2_ret_code(result), result.get_service(),
+                )
+        labels = build_v2_labels(result, self.global_config.get_api().get_bind_ip())
+        if labels is None:
+            self.v2_invalid_results += 1
+            self._log_v2_drop("invalid utf-8 labels", key="invalid-labels")
+            return
+        try:
+            observed = self.v2_aggregator.observe(result, labels)
+        except (ValueError, OverflowError) as error:
+            self.v2_invalid_results += 1
+            self._log_v2_drop(f"invalid result: {error}", key="invalid-result")
+            return
+        if not observed:
+            self._log_v2_drop(
+                "active group capacity reached",
+                key="capacity",
+                instance_type=labels["callee_instance_type"],
+            )
+
+    def _log_v2_drop(self, reason, key=None, instance_type=None):
+        now = time.monotonic()
+        log_key = key or reason
+        if now - self._v2_last_drop_log.get(log_key, 0.0) >= 30.0:
+            self._v2_last_drop_log[log_key] = now
+            active_by_type = self.v2_aggregator.active_counts()
+            self.logger.warning(
+                "[metrics][v2] dropped observation reason=%s instanceType=%s "
+                "activeGroups=%s dropped=%d "
+                "mergeBackDroppedGroups=%d mergeBackDroppedCalls=%d invalidResults=%d",
+                reason, instance_type or "", active_by_type, self.v2_aggregator.dropped,
+                self.v2_aggregator.merge_back_dropped_groups,
+                self.v2_aggregator.merge_back_dropped_calls,
+                self.v2_invalid_results,
+            )
+
     def report(self, result):
         """Record Java label values and period count / delay aggregations."""
         if not self.enabled or self.closed:
+            return
+        if self.v2_aggregator is not None and self._is_v2_result(result):
+            self._report_v2(result)
             return
         method = result.method
         if method:
@@ -160,8 +264,45 @@ class PrometheusReporter(BaseStatReporter):
                 )
                 self._last_pull_revision_log = now
 
+    def aggregate_v2(self):
+        """Seal the current v2 window and publish its Pull snapshot."""
+        groups = self.v2_aggregator.seal()
+        skipped = self.v2_pull.apply(groups) if self.v2_pull is not None else 0
+        if skipped:
+            self._log_v2_drop(
+                f"pull snapshot skipped {skipped} groups; prior snapshot preserved",
+                key="apply-skip",
+            )
+        self.logger.debug(
+            "[metrics][pull-v2] aggregate completed groups=%d skipped=%d dropped=%d "
+            "mergeBackDroppedGroups=%d mergeBackDroppedCalls=%d",
+            len(groups), skipped, self.v2_aggregator.dropped,
+            self.v2_aggregator.merge_back_dropped_groups,
+            self.v2_aggregator.merge_back_dropped_calls,
+        )
+        return len(groups), skipped
+
+    def _update_v2_self_metrics(self):
+        if self.v2_self is None:
+            return
+        self.v2_self.update(
+            aggregator=self.v2_aggregator,
+            push=self.v2_push,
+            invalid_results=self.v2_invalid_results,
+            ret_code_mismatches=self.v2_ret_code_mismatches,
+            config=self.config,
+        )
+
     def render(self):
         """Return the current exported Prometheus text without advancing the period."""
+        self._update_v2_self_metrics()
+        if self.v2_pull is not None:
+            data = self.v2_self.render() + self.v2_pull.render()
+            self.logger.debug(
+                "[metrics][pull] render completed v2 generation=%d groups=%d bytes=%d",
+                self.v2_pull.generation, self.v2_aggregator.active_count(), len(data),
+            )
+            return data
         with self.lock:
             data = generate_latest(self.registry)
             self.logger.debug(
@@ -169,6 +310,11 @@ class PrometheusReporter(BaseStatReporter):
                 self.config.type, self.period, len(self.values), len(data),
             )
             return data
+
+    def render_v2_self_metrics(self) -> bytes:
+        """Return self-observability metrics from their isolated registry."""
+        self._update_v2_self_metrics()
+        return self.v2_self.render() if self.v2_self is not None else b""
 
     def meta_info(self):
         """Advertise the pull endpoint in the SDK client report, never in push mode."""
@@ -188,6 +334,12 @@ class PrometheusReporter(BaseStatReporter):
         if not self.enabled:
             self.logger.info("[metrics] reporter disabled by configuration")
             return
+        if self.report_version == 2 and self.config.type == "pull":
+            self.logger.warning(
+                "[metrics][pull-v2] reportVersion=2 replaces every v1 pull series; "
+                "scrape interval must not exceed v2 interval=%dms or sealed windows are missed",
+                self.config.interval,
+            )
         admin = self.global_config.get_admin()
         if self.config.type == "pull":
             if admin.port < 0:
@@ -222,21 +374,46 @@ class PrometheusReporter(BaseStatReporter):
         else:
             self.session = ClientSession(timeout=ClientTimeout(total=self.global_config.get_api().timeout / 1000))
         self.task = asyncio.create_task(self._run(), name="polaris-prometheus")
+        if self.v2_push is not None:
+            await self.v2_push.start()
         self.started = True
-        interval = self.config.push_interval / 1000 if self.config.type == "push" else PULL_INTERVAL_SECONDS
+        if self.config.type == "push":
+            interval = self.config.push_interval / 1000
+        elif self.v2_pull is not None:
+            interval = self.config.interval / 1000
+        else:
+            interval = PULL_INTERVAL_SECONDS
         port = self.port if self.port is not None else admin.port
+        if self.v2_push is not None:
+            self.logger.info(
+                "[metrics][push] reporter started path=%s v1Interval=%.3fs "
+                "v2Interval=%.3fs admin=%s:%s",
+                self.config.path, interval, self.config.interval / 1000,
+                admin.host, port,
+            )
+            return
         self.logger.info(
             "[metrics][%s] reporter started path=%s interval=%.3fs admin=%s:%s",
             self.config.type, self.config.path, interval, admin.host, port,
         )
 
     async def _metrics(self, request):
-        data = self.render()
+        if self.v2_pull is not None:
+            self._update_v2_self_metrics()
+            self_body = self.v2_self.render()
+            call_body, window_id = self.v2_pull.snapshot()
+            data = self_body + call_body
+        else:
+            data = self.render()
+            window_id = ""
         self.logger.debug(
             "[metrics][pull] served path=%s port=%s series=%d bytes=%d",
             request.path, self.port, len(self.values), len(data),
         )
-        return web.Response(body=data, headers={"Content-Type": CONTENT_TYPE_LATEST})
+        headers = {"Content-Type": CONTENT_TYPE_LATEST}
+        if window_id:
+            headers["X-Polaris-Metrics-Window-ID"] = window_id
+        return web.Response(body=data, headers=headers)
 
     async def _address(self):
         if self.config.address:
@@ -261,13 +438,7 @@ class PrometheusReporter(BaseStatReporter):
         host = node.get_host()
         return f"[{host}]:{node.get_port()}" if ":" in host else f"{host}:{node.get_port()}"
 
-    async def push(self):
-        """POST gauges using Java job / grouping keys; failures retain the current period."""
-        async with self.push_lock:
-            await self._push()
-
-    async def _push(self):
-        address = await self._address()
+    def _target_base(self, address):
         url = urlsplit(address if "://" in address else f"http://{address}")
         if self.config.override_host:
             host = self.config.override_host
@@ -275,8 +446,31 @@ class PrometheusReporter(BaseStatReporter):
             if url.port:
                 netloc += f":{url.port}"
             url = url._replace(netloc=netloc)
-        target = urlunsplit(url._replace(path=url.path.rstrip("/") +
-                           f"/metrics/job/polaris-client/instance/{quote(self.client_id, safe='')}", query=""))
+        return url
+
+    def _v1_target_url(self, address) -> str:
+        url = self._target_base(address)
+        path = url.path.rstrip("/") + (
+            "/metrics/job/polaris-client/instance/" + quote(self.client_id, safe="")
+        )
+        return urlunsplit(url._replace(path=path, query=""))
+
+    def _v2_target_url(self, address, instance_type) -> str:
+        url = self._target_base(address)
+        path = url.path.rstrip("/") + (
+            "/metrics/job/polaris-client/callee_instance_type/"
+            + quote(instance_type, safe="")
+        )
+        return urlunsplit(url._replace(path=path, query=""))
+
+    async def push(self):
+        """POST gauges using Java job / grouping keys; failures retain the current period."""
+        async with self.push_lock:
+            await self._push()
+
+    async def _push(self):
+        address = await self._address()
+        target = self._v1_target_url(address)
         with self.lock:
             self.aggregate(advance=False)
             data = self.render()
@@ -327,6 +521,15 @@ class PrometheusReporter(BaseStatReporter):
                 self.pushing = False
 
     async def _run(self):
+        if self.v2_pull is not None:
+            interval = self.config.interval / 1000
+            while True:
+                await asyncio.sleep(interval)
+                try:
+                    self.aggregate_v2()
+                except Exception as error:
+                    self.logger.warning("Metrics export failed; retaining current period: %s", error)
+            return
         interval = self.config.push_interval / 1000 if self.config.type == "push" else PULL_INTERVAL_SECONDS
         while True:
             await asyncio.sleep(interval)
@@ -364,6 +567,21 @@ class PrometheusReporter(BaseStatReporter):
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
+        if self.v2_pull is not None and self.v2_aggregator.active_count() > 0:
+            try:
+                groups, skipped = self.aggregate_v2()
+                self.logger.info(
+                    "[metrics][pull-v2] close published final window groups=%d skipped=%d",
+                    groups, skipped,
+                )
+            except Exception as error:
+                self.logger.warning(
+                    "[metrics][pull-v2] final close aggregate failed: %s", error)
+        if self.v2_push is not None:
+            try:
+                await self.v2_push.close()
+            except Exception as error:
+                self.logger.warning("v2 push shutdown failed: %s", error)
         if self.runner is not None:
             await self.runner.cleanup()
             self.runner = None
